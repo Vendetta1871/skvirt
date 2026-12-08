@@ -99,8 +99,10 @@ public:
     // wouldn't (no touch activity, tablet-mode gate), hides it otherwise.
     Q_INVOKABLE void togglePanel();
     // Voice input gesture on the space bar (tap, then press-and-hold):
-    // start/stop recording; on stop the clip is decoded locally by vosk-api
-    // and the transcript is typed. cancel discards the take.
+    // start/stop dictation. With the fcitx5-commit addon the current phrase
+    // shows as a live preedit and finished phrases are committed; otherwise
+    // each finished phrase is inserted as soon as Vosk finalizes it. Cancel
+    // discards the take (committed phrases stay).
     Q_INVOKABLE void startVoiceInput();
     Q_INVOKABLE void stopVoiceInput();
     Q_INVOKABLE void cancelVoiceInput();
@@ -133,10 +135,13 @@ private:
     void commitUnicode(const QString &text);
     void refreshSuggestions();
 
-    // Voice input: state machine + typing the transcript into the app.
+    // Voice input: state machine + live preedit / segment insertion.
     void setVoiceState(const QString &state, const QString &message = {});
     void voiceError(const QString &message);
     void typeRecognizedText(const QString &text);
+    // Drop the voice preedit if one is shown (a key/commit path is about to
+    // run: the engine and the field must not mix preedit with typed text).
+    void clearVoicePreedit();
 
     // Auto show/hide decision engine (Windows-like touch behaviour).
     void showKeyboard();   // map + ensure fcitx VK backend loaded for key routing
@@ -168,6 +173,13 @@ private:
     QString m_voiceState = QStringLiteral("idle");
     QString m_voiceMessage;      // detail text of the "error" state
     bool m_voiceAvailable = false;
+    // Live dictation state: whether the current take shows its preedit via
+    // the addon (false = each finished phrase is inserted directly), how many
+    // phrases it has committed so far (for the space-between-phrases rule),
+    // and the preedit text currently shown (empty = none).
+    bool m_voiceLive = false;
+    int m_voiceSegments = 0;
+    QString m_voicePreedit;
 
     bool m_visible = false;
     bool m_shift = false;

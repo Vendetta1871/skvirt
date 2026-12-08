@@ -125,15 +125,47 @@ void KeyboardController::initBackend()
         setVoiceState(QStringLiteral("recording"));
     });
     connect(m_voice.get(), &VoiceInput::recordingStopped, this, [this] {
-        setVoiceState(QStringLiteral("processing"));  // recognized/failed follow async
+        setVoiceState(QStringLiteral("processing"));  // release tail + final flush follow
     });
-    connect(m_voice.get(), &VoiceInput::recognized, this, [this](const QString &text) {
-        if (!text.isEmpty())
-            typeRecognizedText(text);
+    connect(m_voice.get(), &VoiceInput::partial, this, [this](const QString &text) {
+        if (!m_voiceLive)
+            return;  // segment mode: nothing is ever shown before it's final
+        const QString prefix = m_voiceSegments > 0 ? QStringLiteral(" ") : QString();
+        m_voicePreedit = text.isEmpty() ? QString() : prefix + text;
+        m_fcitx->setPreeditAsync(m_voicePreedit);
+    });
+    connect(m_voice.get(), &VoiceInput::segment, this, [this](const QString &text) {
+        const QString prefix = m_voiceSegments > 0 ? QStringLiteral(" ") : QString();
+        if (m_voiceLive && m_fcitx && m_fcitx->commitString(prefix + text)) {
+            // The addon clears the voice preedit in the same call.
+            qDebug() << "skvirt: voice input: committed" << text.size()
+                     << "chars via fcitx5-commit";
+        } else {
+            if (m_voiceLive)
+                m_voiceLive = false;  // the addon stopped answering: finish this take typed
+            typeRecognizedText(prefix + text);
+        }
+        ++m_voiceSegments;
+        m_voicePreedit.clear();
+        m_word.clear();
+        refreshSuggestions();
+    });
+    connect(m_voice.get(), &VoiceInput::finished, this, [this] {
+        if (!m_voicePreedit.isEmpty())
+            m_fcitx->setPreeditAsync({});  // last partial was never committed
+        m_voicePreedit.clear();
         setVoiceState(QStringLiteral("idle"));
     });
     connect(m_voice.get(), &VoiceInput::failed, this,
             [this](const QString &message) { voiceError(message); });
+    connect(m_fcitx.get(), &FcitxIm::preeditRefused, this, [this] {
+        // Focus moved mid-take: the take is over, already committed segments stay.
+        m_voice->cancelRecording();
+        clearVoicePreedit();
+        if (m_voiceState != QLatin1String("idle"))
+            setVoiceState(QStringLiteral("idle"));
+        voiceError(QStringLiteral("the text field lost focus"));
+    });
     connect(m_voice.get(), &VoiceInput::availabilityChanged, this, [this](bool available) {
         if (m_voiceAvailable == available)
             return;
@@ -294,6 +326,7 @@ void KeyboardController::commitText(const QString &text)
 {
     if (text.isEmpty() || !m_kbd)
         return;
+    clearVoicePreedit();  // typing with a second finger mid-take ends the preedit first
 
     QChar ch = text.at(0);
     PhysKey pk;
@@ -320,6 +353,7 @@ void KeyboardController::commitKeyAt(const QString &keyName, bool shifted, const
 {
     if (!m_kbd)
         return;
+    clearVoicePreedit();
 
     int keycode;
     if (evdevForKeyName(keyName, keycode)) {
@@ -386,6 +420,7 @@ void KeyboardController::sendSpecial(const QString &name)
 {
     if (!m_kbd)
         return;
+    clearVoicePreedit();
     int keycode;
     if (!specialKey(name, keycode)) {
         qWarning() << "skvirt: unknown special key:" << name;
@@ -447,6 +482,7 @@ void KeyboardController::commitSuggestion(int index)
 {
     if (!m_kbd || !m_engine || index < 0 || index >= m_suggestions.size())
         return;
+    clearVoicePreedit();
     const QString candidate = m_suggestions.at(index);
 
     if (m_engine->isPinyinBackend()) {
@@ -614,6 +650,11 @@ void KeyboardController::startVoiceInput()
         voiceError(m_voice->unavailableReason());
         return;
     }
+    // Decide the mode once per take: a no-op SetPreedit probes whether the
+    // addon can show a live preedit on the focused field (Ok) or not.
+    m_voiceLive = m_fcitx && m_fcitx->setPreedit({}) == FcitxIm::PreeditReply::Ok;
+    m_voiceSegments = 0;
+    m_voicePreedit.clear();
     if (!m_voice->startRecording())
         voiceError(QStringLiteral("no microphone available"));
 }
@@ -630,12 +671,22 @@ void KeyboardController::cancelVoiceInput()
     if (!m_voice)
         return;
     m_voice->cancelRecording();
+    clearVoicePreedit();  // already committed segments stay
     if (m_voiceState != QLatin1String("idle"))
         setVoiceState(QStringLiteral("idle"));
 }
 
-// Insert the transcript: in one commit through the fcitx5-commit addon when
-// it's installed. Otherwise it is typed: whatever the active layout has a key
+void KeyboardController::clearVoicePreedit()
+{
+    if (m_voicePreedit.isEmpty() || !m_fcitx)
+        return;
+    m_voicePreedit.clear();
+    m_fcitx->setPreeditAsync({});
+}
+
+// Insert a finished phrase (segment mode, or a live take whose commit got
+// refused): in one commit through the fcitx5-commit addon when it's
+// installed. Otherwise it is typed: whatever the active layout has a key
 // for goes through the fast uinput tap path at that key's position — looked
 // up on the layout itself, not on US positions, since what a key types
 // depends on the layout: Russian speech on a US layout must not come out as

@@ -2,23 +2,25 @@
 
 #include <QAudioFormat>
 #include <QByteArray>
-#include <QMutex>
 #include <QObject>
 #include <QString>
-#include <memory>
-
-struct VoskModel;  // opaque handle from vosk_api.h (typedef struct VoskModel)
 
 class QAudioSource;
 class QIODevice;
 class QTimer;
+class QThread;
+class VoskWorker;  // streaming vosk-api wrapper, owned by this (defined in .cpp)
 
 // Push-to-talk voice input decoded in-process by vosk-api: no server, no
-// network. The recognition model for the active keyboard language is loaded
-// lazily on the first dictation and released again once the panel has been
-// hidden for a while, so its memory is only paid for while dictating. When no
-// model for the current language is installed, availabilityChanged(false)
-// keeps the UI hint hidden and start/stop degrade to a brief error note.
+// network. Audio is streamed to a worker thread as it is captured, so the
+// current utterance is decoded while you speak: finished utterances arrive as
+// segment() signals, the unfinished one as partial() signals, and the tail is
+// flushed with finished() when the take ends. The recognition model for the
+// active keyboard language loads lazily on the first dictation and is released
+// again once the panel has been hidden for a while, so its memory is only paid
+// for while dictating. When no model for the current language is installed,
+// availabilityChanged(false) keeps the UI hint hidden and start/stop degrade
+// to a brief error note.
 class VoiceInput : public QObject
 {
     Q_OBJECT
@@ -42,12 +44,12 @@ public:
     // Start capturing the default microphone. Returns false immediately when
     // there is no usable input device; otherwise recordingStarted() follows.
     bool startRecording();
-    // Stop (after a short tail, so the last syllable isn't cut off) and hand
-    // the clip to a worker thread for decoding: recordingStopped() fires right
-    // away, the transcript arrives via recognized(), problems via failed().
+    // Stop (after a short tail, so the last syllable isn't cut off) and flush
+    // the decoder: recordingStopped() fires right away, the last segment and
+    // then finished() follow.
     void stopRecording();
-    // Stop and discard (gesture cancelled, panel hidden, …), including a
-    // decode already running — no signals after.
+    // Stop and discard (gesture cancelled, panel hidden, …), including a take
+    // still being decoded — no signals of the cancelled take after.
     void cancelRecording();
 
     // Panel visibility: showing cancels a pending model unload, hiding arms
@@ -58,33 +60,32 @@ public:
 signals:
     void availabilityChanged(bool available);
     void recordingStarted();
-    // The take is over (released, or the 2-minute cap hit); decoding follows.
+    // The take is over (released, or the 2-minute cap hit); the decoder flushes
+    // its tail and finished() follows.
     void recordingStopped();
-    void recognized(const QString &text);
+    // Unstable transcription of the utterance currently being spoken; may
+    // change or vanish before the utterance is finalized.
+    void partial(const QString &text);
+    // A finished utterance (a pause ended it, or the take ended): final, never
+    // changes again.
+    void segment(const QString &text);
+    // The take's decoding is done; nothing more will arrive for it.
+    void finished();
     void failed(const QString &message);
 
 private:
     void finishCapture();
     void releaseSource();
-    void releaseModel();       // drop the cached model (vosk refcounts it)
-    void transcribeClip();     // decode on a worker thread
+    void releaseModel();       // drop the cached model (queued on the worker)
     QString modelPath() const; // directory of the model for the current language
 
-    // Model cache shared with the decode worker. VoskModel itself is
-    // refcounted by vosk (a live recognizer keeps it alive), so releasing it
-    // here while a decode runs is safe; the shared_ptr keeps the cache object
-    // alive until the worker is done with it.
-    struct ModelCache {
-        QMutex mutex;
-        QString path;            // directory of the loaded model
-        VoskModel *model = nullptr;
-    };
-    std::shared_ptr<ModelCache> m_modelCache;
+    QThread *m_thread = nullptr;   // runs the vosk decoder
+    VoskWorker *m_worker = nullptr;
 
     QAudioSource *m_source = nullptr;
     QIODevice *m_captureIo = nullptr;  // pull device handed out by m_source
-    QByteArray m_pcm;                  // captured samples
-    QAudioFormat m_format;             // what m_pcm was captured in
+    QByteArray m_leftover;             // incomplete trailing frame, kept until the next read
+    QAudioFormat m_format;             // what the capture device hands us
     QTimer *m_limitTimer;              // caps one take at 2 minutes
     QTimer *m_tailTimer;               // keeps capturing briefly after release
     QTimer *m_unloadTimer;             // releases the model while hidden

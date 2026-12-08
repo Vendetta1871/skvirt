@@ -3,6 +3,8 @@
 #include <QtDBus/QDBusConnection>
 #include <QtDBus/QDBusInterface>
 #include <QtDBus/QDBusMessage>
+#include <QtDBus/QDBusPendingCall>
+#include <QtDBus/QDBusPendingCallWatcher>
 #include <QtDBus/QDBusArgument>
 #include <QtDBus/QDBusMetaType>
 #include <QDebug>
@@ -178,4 +180,46 @@ bool FcitxIm::commitString(const QString &text) const
     const QDBusMessage reply = QDBusConnection::sessionBus().call(call, QDBus::Block, 500);
     return reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()
         && reply.arguments().at(0).toBool();
+}
+
+FcitxIm::PreeditReply FcitxIm::setPreedit(const QString &text) const
+{
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        QLatin1String(kService), QStringLiteral("/commit"),
+        QStringLiteral("io.github.vendetta1871.Commit1"), QStringLiteral("SetPreedit"));
+    call << text;
+    const QDBusMessage reply = QDBusConnection::sessionBus().call(call, QDBus::Block, 500);
+    if (reply.type() == QDBusMessage::ErrorMessage) {
+        // An addon without SetPreedit (or none at all) answers with one of
+        // these: live mode is simply unavailable, not an error to report.
+        const QString err = reply.errorName();
+        if (err == QLatin1String("org.freedesktop.DBus.Error.UnknownMethod")
+            || err == QLatin1String("org.freedesktop.DBus.Error.UnknownObject")
+            || err == QLatin1String("org.freedesktop.DBus.Error.ServiceUnknown"))
+            return PreeditReply::Unsupported;
+        return PreeditReply::Refused;
+    }
+    return reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()
+               && reply.arguments().at(0).toBool()
+        ? PreeditReply::Ok
+        : PreeditReply::Refused;
+}
+
+void FcitxIm::setPreeditAsync(const QString &text)
+{
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        QLatin1String(kService), QStringLiteral("/commit"),
+        QStringLiteral("io.github.vendetta1871.Commit1"), QStringLiteral("SetPreedit"));
+    call << text;
+    QDBusPendingCall pending = QDBusConnection::sessionBus().asyncCall(call);
+    auto *watcher = new QDBusPendingCallWatcher(pending, this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher] {
+        watcher->deleteLater();
+        const QDBusMessage reply = watcher->reply();
+        const bool ok = !watcher->error().isValid()
+            && reply.type() == QDBusMessage::ReplyMessage
+            && !reply.arguments().isEmpty() && reply.arguments().at(0).toBool();
+        if (!ok)
+            emit preeditRefused();
+    });
 }

@@ -216,7 +216,7 @@ Rectangle {
     readonly property real headerH: Math.max(20, Math.round(Screen.height * 0.022))
     readonly property real barArea: barVisible ? barH + rowSpacing : 0
 
-    // Voice-input status strip (recording / transcribing / error note),
+    // Voice-input status strip (recording / finishing / error note),
     // shown in the same slot style as the suggestion bar while active.
     readonly property bool voiceBarVisible: KeyboardController.voiceState !== "idle"
     readonly property real voiceBarArea: voiceBarVisible ? barH + rowSpacing : 0
@@ -338,9 +338,9 @@ Rectangle {
                         text: {
                             var s = KeyboardController.voiceState
                             if (s === "recording")
-                                return "Listening… release Space to transcribe"
+                                return "Listening… release Space to finish"
                             if (s === "processing")
-                                return "Transcribing…"
+                                return "Finishing…"
                             return KeyboardController.voiceMessage
                         }
                         color: pal.subText

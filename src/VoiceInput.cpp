@@ -5,21 +5,20 @@
 #include <vosk_api.h>
 
 #include <QAudioDevice>
-#include <QAudioFormat>
 #include <QAudioSource>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
-#include <QFutureWatcher>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QMediaDevices>
-#include <QMutexLocker>
 #include <QStandardPaths>
-#include <QtConcurrent>
+#include <QThread>
 #include <QtEndian>
 #include <QTimer>
-#include <QVector>
 
 #include <algorithm>
+#include <atomic>
 #include <utility>
 
 namespace {
@@ -28,20 +27,10 @@ constexpr int kMaxRecordMs = 120 * 1000;
 // Capture keeps running this long after release: people let go of the key
 // while still finishing the last syllable.
 constexpr int kTailMs = 200;
-// Clips shorter than this are silence/accidental releases: skip decoding.
-constexpr qreal kMinClipSeconds = 0.3;
 // The model is released this long after the panel hid: long enough that
 // re-showing the keyboard (or switching layouts back) doesn't reload it,
 // short enough that an idle keyboard doesn't keep hundreds of MB around.
 constexpr int kModelIdleUnloadMs = 60 * 1000;
-// Vosk wants 16 kHz mono 16-bit PCM; feed it one second at a time.
-constexpr int kChunkBytes = 32000;
-
-// Result of one decoded take, produced on the worker thread.
-struct Transcript {
-    QString text;
-    QString error;
-};
 
 // fcitx IM unique name -> name of the model subdirectory for that language.
 // "keyboard-ru" -> "ru"; the English layouts share one model. The pinyin IM
@@ -57,13 +46,14 @@ QString languageKeyForIM(const QString &imName)
     return key;
 }
 
-// Parse one vosk result JSON ({"text": "…"}) into plain text.
-QString resultText(const char *json)
+// Parse one vosk result JSON ({"text": "…"} or {"partial": "…"}) into plain
+// text.
+QString jsonText(const char *json, const char *key)
 {
     if (!json)
         return {};
     return QJsonDocument::fromJson(QByteArray(json)).object()
-        .value(QStringLiteral("text")).toString();
+        .value(QLatin1String(key)).toString();
 }
 
 // Vosk's decode of pure noise is a pile of low-value "words"; nothing with a
@@ -74,26 +64,34 @@ bool isSpoken(const QString &text)
                        [](QChar c) { return c.isLetterOrNumber(); });
 }
 
-// Convert captured samples to what vosk needs: 16 kHz, mono, 16-bit LE. The
-// common case (the format was honoured while capturing) is a plain copy;
-// anything else is downmixed and linearly resampled — good enough for speech.
-QByteArray toVoskPcm(QByteArray pcm, const QAudioFormat &fmt)
+// Convert captured samples to mono 16-bit LE Int16 at the capture rate —
+// vosk resamples internally, so nothing else is touched. Downmixes and
+// converts sample formats as needed; bytes of an incomplete trailing frame
+// (fewer than fmt.bytesPerFrame()) are left in *leftover for the next call.
+QByteArray toMonoInt16(const QByteArray &pcm, const QAudioFormat &fmt,
+                       QByteArray *leftover)
 {
-    constexpr int kRate = 16000;
-    if (fmt.sampleRate() == kRate && fmt.channelCount() == 1
-        && fmt.sampleFormat() == QAudioFormat::Int16)
-        return pcm;
-    if (fmt.sampleRate() <= 0 || fmt.bytesPerFrame() <= 0)
+    if (fmt.sampleRate() <= 0 || fmt.bytesPerFrame() <= 0) {
+        leftover->clear();
         return {};
+    }
+    const qsizetype frameBytes = fmt.bytesPerFrame();
+    const qsizetype completeFrames = pcm.size() / frameBytes;
+    *leftover = pcm.mid(completeFrames * frameBytes);
+    if (completeFrames == 0)
+        return {};
+    // The common case (the format was honoured while capturing) is a copy.
+    if (fmt.channelCount() == 1 && fmt.sampleFormat() == QAudioFormat::Int16)
+        return pcm.first(completeFrames * frameBytes);
 
     const int channels = qMax(1, fmt.channelCount());
-    const int frames = int(pcm.size() / fmt.bytesPerFrame());
-    QVector<float> mono(frames);
-    for (int f = 0; f < frames; ++f) {
+    QByteArray out;
+    out.reserve(int(completeFrames) * 2);
+    for (qsizetype f = 0; f < completeFrames; ++f) {
         float sum = 0.f;
         for (int c = 0; c < channels; ++c) {
             const uchar *s = reinterpret_cast<const uchar *>(pcm.constData())
-                             + f * fmt.bytesPerFrame() + c * fmt.bytesPerSample();
+                             + f * frameBytes + c * fmt.bytesPerSample();
             float v = 0.f;
             switch (fmt.sampleFormat()) {
             case QAudioFormat::Int16:
@@ -113,20 +111,7 @@ QByteArray toVoskPcm(QByteArray pcm, const QAudioFormat &fmt)
             }
             sum += v;
         }
-        mono[f] = sum / channels;
-    }
-
-    const qreal ratio = qreal(fmt.sampleRate()) / kRate;
-    const int outFrames = int(frames / ratio);
-    QByteArray out;
-    out.reserve(outFrames * 2);
-    for (int i = 0; i < outFrames; ++i) {
-        const qreal pos = i * ratio;
-        const int i0 = int(pos);
-        const qreal frac = pos - i0;
-        const float a = mono[i0];
-        const float b = mono[qMin(i0 + 1, frames - 1)];
-        const qint16 s = qBound(-32768, int((a + (b - a) * frac) * 32767.f), 32767);
+        const qint16 s = qBound(-32768, int(sum / channels * 32767.f), 32767);
         out.append(char(s & 0xff));
         out.append(char((s >> 8) & 0xff));
     }
@@ -134,13 +119,204 @@ QByteArray toVoskPcm(QByteArray pcm, const QAudioFormat &fmt)
 }
 } // namespace
 
+// Vosk decode worker: lives on VoiceInput's thread together with the model
+// cache and the current recognizer, so every vosk call happens on that one
+// thread and no locking is needed. All slots ignore calls of stale takes
+// (a cancelled take's queued events must not touch the new one).
+class VoskWorker : public QObject
+{
+    Q_OBJECT
+public:
+    explicit VoskWorker(QObject *parent = nullptr) : QObject(parent) {}
+    ~VoskWorker() override
+    {
+        // Safety net; a properly ended take has freed both already.
+        vosk_recognizer_free(m_rec);
+        vosk_model_free(m_model);
+    }
+
+    // VoiceInput counts the bytes it has posted for decoding but the worker
+    // hasn't consumed yet; called from VoiceInput's thread, atomics only.
+    void addPending(qsizetype bytes) { m_pending.fetch_add(bytes, std::memory_order_relaxed); }
+
+signals:
+    void partial(quint64 take, const QString &text);
+    void segment(quint64 take, const QString &text);
+    void finished(quint64 take);
+    void failed(const QString &message);
+
+public slots:
+    void begin(quint64 take, const QString &modelPath, int sampleRate);
+    void feed(quint64 take, const QByteArray &pcm);
+    void finish(quint64 take);
+    void abort(quint64 take);
+    void releaseModel();
+
+private:
+    void maybePartial();
+
+    VoskModel *m_model = nullptr;
+    QString m_modelPath;        // directory of the loaded model
+    VoskRecognizer *m_rec = nullptr;
+    quint64 m_take = 0;         // take currently being decoded
+    QByteArray m_buffer;        // fed-but-unprocessed samples
+    int m_sampleRate = 16000;
+    int m_pieceBytes = 3200;    // 100 ms of 16-bit mono
+    std::atomic<qsizetype> m_pending{0};
+    QString m_lastPartial;      // last partial emitted, for change filtering
+    QElapsedTimer m_partialClock;  // paces the partial requests to 100 ms
+};
+
+void VoskWorker::begin(quint64 take, const QString &modelPath, int sampleRate)
+{
+    m_take = take;
+    m_buffer.clear();
+    m_lastPartial.clear();
+    m_partialClock.restart();
+    // Lazy load: the first dictation in this language pays for it, later ones
+    // reuse the model.
+    if (!m_model || m_modelPath != modelPath) {
+        if (m_model)
+            vosk_model_free(m_model);
+        m_model = vosk_model_new(modelPath.toUtf8().constData());
+        m_modelPath = m_model ? modelPath : QString();
+        if (!m_model) {
+            emit failed(QStringLiteral("could not load the Vosk model from %1")
+                            .arg(modelPath));
+            return;
+        }
+    }
+    m_sampleRate = sampleRate > 0 ? sampleRate : 16000;
+    m_pieceBytes = m_sampleRate / 10 * 2;  // 100 ms of 16-bit mono
+    // Vosk resamples internally, so the device's real rate is passed through.
+    // The recognizer holds a reference on the model, so it stays alive even
+    // if the model is released from under us meanwhile.
+    m_rec = vosk_recognizer_new(m_model, float(m_sampleRate));
+    if (!m_rec) {
+        emit failed(QStringLiteral("could not start a Vosk recognizer"));
+        return;
+    }
+}
+
+void VoskWorker::feed(quint64 take, const QByteArray &pcm)
+{
+    m_pending.fetch_sub(pcm.size(), std::memory_order_relaxed);
+    if (take != m_take || !m_rec)
+        return;  // stale take, or the take is already over
+    m_buffer.append(pcm);
+
+    const char *data = m_buffer.constData();
+    qsizetype off = 0;
+    while (m_buffer.size() - off >= m_pieceBytes) {
+        // 1 back means the endpointer saw enough silence: the utterance is
+        // complete and never changes again — emit it (a take may contain
+        // pauses) and keep going.
+        if (vosk_recognizer_accept_waveform(m_rec, data + off, m_pieceBytes) == 1) {
+            const QString text =
+                jsonText(vosk_recognizer_result(m_rec), "text").simplified();
+            if (isSpoken(text))
+                emit segment(take, text);
+            m_lastPartial.clear();  // the utterance it belonged to is gone
+        }
+        off += m_pieceBytes;
+    }
+    m_buffer.remove(0, int(off));
+    maybePartial();
+}
+
+void VoskWorker::maybePartial()
+{
+    if (!m_rec)
+        return;
+    // Only when decoding has caught up (less than one piece still queued) and
+    // at most every 100 ms: partial work is shed automatically if decoding
+    // falls behind.
+    if (m_pending.load(std::memory_order_relaxed) >= m_pieceBytes)
+        return;
+    if (m_partialClock.isValid() && m_partialClock.elapsed() < 100)
+        return;
+    m_partialClock.restart();
+    const QString text =
+        jsonText(vosk_recognizer_partial_result(m_rec), "partial").simplified();
+    if (text != m_lastPartial) {
+        m_lastPartial = text;
+        emit partial(m_take, text);
+    }
+}
+
+void VoskWorker::finish(quint64 take)
+{
+    if (take != m_take)
+        return;  // stale take: its cancel already dropped everything
+    if (m_rec) {
+        // Decode what is left, then flush the pipeline: the last utterance,
+        // cut off by the release, only comes out with FinalResult.
+        if (!m_buffer.isEmpty())
+            vosk_recognizer_accept_waveform(m_rec, m_buffer.constData(),
+                                            m_buffer.size());
+        m_buffer.clear();
+        const QString text =
+            jsonText(vosk_recognizer_final_result(m_rec), "text").simplified();
+        if (isSpoken(text))
+            emit segment(take, text);
+        vosk_recognizer_free(m_rec);
+        m_rec = nullptr;
+    }
+    emit finished(take);
+}
+
+void VoskWorker::abort(quint64 take)
+{
+    if (take != m_take)
+        return;  // a newer take owns the recognizer now
+    if (m_rec) {
+        vosk_recognizer_free(m_rec);
+        m_rec = nullptr;
+    }
+    m_buffer.clear();
+    m_lastPartial.clear();
+}
+
+void VoskWorker::releaseModel()
+{
+    if (!m_model)
+        return;
+    // Refcounted by vosk: a live recognizer holds its own reference and keeps
+    // the memory alive until it finishes.
+    vosk_model_free(m_model);
+    m_model = nullptr;
+    m_modelPath.clear();
+    qDebug() << "skvirt: voice input: released the Vosk model";
+}
+
 VoiceInput::VoiceInput(QObject *parent) : QObject(parent)
 {
     // Vosk/Kaldi log chatter at info level by default; a keyboard app has no
     // use for it (real errors still come through return values).
     vosk_set_log_level(-1);
 
-    m_modelCache = std::make_shared<ModelCache>();
+    m_thread = new QThread(this);
+    m_thread->setObjectName(QStringLiteral("skvirt-vosk"));
+    m_worker = new VoskWorker();
+    m_worker->moveToThread(m_thread);
+    m_thread->start();
+
+    // Stale-take filtering: signals of a cancelled take are dropped here, so
+    // the controller never sees them.
+    connect(m_worker, &VoskWorker::partial, this, [this](quint64 take, const QString &text) {
+        if (take == m_takeId)
+            emit partial(text);
+    });
+    connect(m_worker, &VoskWorker::segment, this, [this](quint64 take, const QString &text) {
+        if (take == m_takeId)
+            emit segment(text);
+    });
+    connect(m_worker, &VoskWorker::finished, this, [this](quint64 take) {
+        if (take == m_takeId)
+            emit finished();
+    });
+    connect(m_worker, &VoskWorker::failed, this, &VoiceInput::failed);
+
     m_limitTimer = new QTimer(this);
     m_limitTimer->setSingleShot(true);
     m_limitTimer->setInterval(kMaxRecordMs);
@@ -158,9 +334,13 @@ VoiceInput::VoiceInput(QObject *parent) : QObject(parent)
 VoiceInput::~VoiceInput()
 {
     cancelRecording();
-    // A decode worker may still hold a reference; vosk keeps the model alive
-    // until it lets go, so this only drops our own.
+    // Queued ahead of the quit event, so the model is released before the
+    // worker thread goes away.
     releaseModel();
+    m_thread->quit();
+    m_thread->wait();
+    delete m_worker;  // no event loop left to deleteLater on
+    m_worker = nullptr;
 }
 
 void VoiceInput::setKeyboardIM(const QString &imName)
@@ -223,15 +403,14 @@ bool VoiceInput::startRecording()
     }
 
     QAudioFormat format;
-    format.setSampleRate(16000);   // vosk's native rate: no resampling later
+    format.setSampleRate(16000);   // vosk's native rate: cheapest capture
     format.setChannelCount(1);
     format.setSampleFormat(QAudioFormat::Int16);
     if (!device.isFormatSupported(format))
-        format = device.preferredFormat();  // converted in toVoskPcm()
+        format = device.preferredFormat();  // converted in toMonoInt16()
 
     m_source = new QAudioSource(device, format, this);
-    m_pcm.clear();
-    m_pcm.reserve(format.bytesForDuration(qint64(kMaxRecordMs) * 1000));
+    m_leftover.clear();
 
     m_captureIo = m_source->start();  // pull mode: we read() as data arrives
     if (!m_captureIo) {
@@ -240,12 +419,25 @@ bool VoiceInput::startRecording()
         m_source = nullptr;
         return false;
     }
-    connect(m_captureIo, &QIODevice::readyRead, this, [this] {
-        m_pcm.append(m_captureIo->readAll());
-    });
 
     m_format = format;
     m_recording = true;
+    // This take's id: cancels anything still queued from an earlier take and
+    // tags every event posted for this one.
+    const quint64 take = ++m_takeId;
+    connect(m_captureIo, &QIODevice::readyRead, this, [this, take] {
+        QByteArray raw = m_captureIo->readAll();
+        raw.prepend(std::exchange(m_leftover, QByteArray()));
+        const QByteArray mono = toMonoInt16(raw, m_format, &m_leftover);
+        if (mono.isEmpty())
+            return;
+        m_worker->addPending(mono.size());
+        QMetaObject::invokeMethod(m_worker, &VoskWorker::feed, Qt::QueuedConnection,
+                                  quint64(take), QByteArray(mono));
+    });
+    QMetaObject::invokeMethod(m_worker, &VoskWorker::begin, Qt::QueuedConnection,
+                              quint64(take), QString(modelPath()), int(format.sampleRate()));
+
     m_limitTimer->start();
     emit recordingStarted();
     return true;
@@ -263,16 +455,17 @@ void VoiceInput::stopRecording()
 
 void VoiceInput::finishCapture()
 {
-    m_pcm.append(m_captureIo->readAll());  // still buffered: the last bit of speech
+    QByteArray raw = m_captureIo->readAll();  // still buffered: the last bit of speech
+    raw.prepend(std::exchange(m_leftover, QByteArray()));
+    const QByteArray mono = toMonoInt16(raw, m_format, &m_leftover);
     releaseSource();
-
-    const qreal seconds = m_format.durationForBytes(m_pcm.size()) / 1e6;
-    if (seconds < kMinClipSeconds) {
-        m_pcm.clear();
-        emit recognized(QString());  // too short: nothing to decode
-        return;
+    if (!mono.isEmpty()) {
+        m_worker->addPending(mono.size());
+        QMetaObject::invokeMethod(m_worker, &VoskWorker::feed, Qt::QueuedConnection,
+                                  quint64(m_takeId), QByteArray(mono));
     }
-    transcribeClip();
+    QMetaObject::invokeMethod(m_worker, &VoskWorker::finish, Qt::QueuedConnection,
+                              quint64(m_takeId));
 }
 
 void VoiceInput::cancelRecording()
@@ -282,8 +475,11 @@ void VoiceInput::cancelRecording()
     m_tailTimer->stop();
     if (m_source)  // recording, or still in the tail
         releaseSource();
-    m_pcm.clear();
-    ++m_takeId;  // any decode still running delivers to nobody
+    m_leftover.clear();
+    const quint64 take = m_takeId;
+    ++m_takeId;  // any queued result of this take delivers to nobody
+    QMetaObject::invokeMethod(m_worker, &VoskWorker::abort, Qt::QueuedConnection,
+                              quint64(take));
 }
 
 void VoiceInput::panelShown()
@@ -306,83 +502,11 @@ void VoiceInput::releaseSource()
 
 void VoiceInput::releaseModel()
 {
-    QMutexLocker locker(&m_modelCache->mutex);
-    if (!m_modelCache->model)
-        return;
-    // Refcounted by vosk: a decode still running holds its own reference and
-    // keeps the memory alive until it finishes.
-    vosk_model_free(m_modelCache->model);
-    m_modelCache->model = nullptr;
-    m_modelCache->path.clear();
-    qDebug() << "skvirt: voice input: released the Vosk model";
+    // The model lives on the worker thread; drop it there (vosk refcounts it,
+    // a live recognizer keeps the memory alive until it finishes).
+    if (m_worker)
+        QMetaObject::invokeMethod(m_worker, &VoskWorker::releaseModel,
+                                  Qt::QueuedConnection);
 }
 
-void VoiceInput::transcribeClip()
-{
-    // Fresh from the config file so edits from System Settings apply
-    // without a restart.
-    SkvirtSettings::self()->load();
-
-    const QByteArray pcm = toVoskPcm(std::move(m_pcm), m_format);
-    m_pcm.clear();
-    const QString path = modelPath();
-    const quint64 take = ++m_takeId;
-    auto cache = m_modelCache;  // keeps the cache alive while the worker runs
-
-    auto *watcher = new QFutureWatcher<Transcript>(this);
-    connect(watcher, &QFutureWatcher<Transcript>::finished, this,
-            [this, watcher, take] {
-        const Transcript t = watcher->result();
-        watcher->deleteLater();
-        if (take != m_takeId)
-            return;  // cancelled (or superseded) while decoding
-        if (!t.error.isEmpty()) {
-            emit failed(t.error);
-            return;
-        }
-        emit recognized(isSpoken(t.text) ? t.text : QString());
-    });
-
-    watcher->setFuture(QtConcurrent::run(
-        [cache, path, pcm]() -> Transcript {
-            VoskModel *model = nullptr;
-            {
-                QMutexLocker locker(&cache->mutex);
-                if (!cache->model || cache->path != path) {
-                    // Lazy load: the first dictation in this language pays
-                    // for it, later ones reuse the model.
-                    if (cache->model)
-                        vosk_model_free(cache->model);
-                    cache->model = vosk_model_new(path.toUtf8().constData());
-                    cache->path = cache->model ? path : QString();
-                    if (!cache->model)
-                        return {QString(), QStringLiteral(
-                                      "could not load the Vosk model from %1")
-                                      .arg(path)};
-                }
-                model = cache->model;
-            }
-            // The recognizer holds a reference on the model, so it stays
-            // alive even if it is released from under us meanwhile.
-            VoskRecognizer *rec = vosk_recognizer_new(model, 16000);
-            if (!rec)
-                return {QString(),
-                        QStringLiteral("could not start a Vosk recognizer")};
-
-            QString text;
-            const char *data = pcm.constData();
-            for (qsizetype off = 0; off < pcm.size(); off += kChunkBytes) {
-                const int n = int(std::min(qsizetype(kChunkBytes), pcm.size() - off));
-                // 1 back means the endpointer saw enough silence: the
-                // utterance is complete — collect it and keep going (a take
-                // may contain pauses).
-                if (vosk_recognizer_accept_waveform(rec, data + off, n) == 1)
-                    text += resultText(vosk_recognizer_result(rec));
-            }
-            // Flush the pipeline: the last utterance, cut off by the release,
-            // only comes out with FinalResult.
-            text += resultText(vosk_recognizer_final_result(rec));
-            vosk_recognizer_free(rec);
-            return {text.simplified(), {}};
-        }));
-}
+#include "VoiceInput.moc"  // AUTOMOC: moc output for the VoskWorker in this file

@@ -4,7 +4,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Quick Qml DBus Widgets Concurrent Multimedia)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Quick Qml DBus Widgets Multimedia)
 find_package(LayerShellQt REQUIRED)
 find_package(KF6Config REQUIRED)
 find_package(KF6CoreAddons REQUIRED)
@@ -64,7 +64,6 @@ target_link_libraries(skvirt PRIVATE
     Qt6::Qml
     Qt6::DBus
     Qt6::Widgets
-    Qt6::Concurrent
     Qt6::Multimedia
     LayerShellQt::Interface
     KF6::ConfigCore

@@ -37,9 +37,13 @@ fcitx5 tray icon keeps working. fcitx5 never even knows skvirt exists.
   dictionaries for Latin/Cyrillic layouts, and **libime pinyin candidates**
   (the same engine and data as fcitx5-pinyin) when a Chinese IM is active.
   Tapping a pinyin candidate commits the hanzi directly.
-- **Voice input via Vosk (built in, offline):** tap `space`, then press-and-hold
-  it to dictate — recording runs while you hold, releasing decodes with
-  vosk-api and types the text. The recognition model for the active keyboard
+- **Voice input via Vosk (built in, offline):** tap `space`, then
+  press-and-hold it to dictate — the current phrase appears **live,
+  underlined** (as an IME preedit) while you speak, and every finished phrase
+  is committed when Vosk hits a pause, so long dictation never piles up. With
+  the fcitx5-commit addon (≥ 0.2.0) you get this live preedit; with an older
+  addon (or none), phrases appear one by one after each pause instead —
+  nothing is ever erased. The recognition model for the active keyboard
   language loads lazily on the first dictation and is released again once the
   keyboard has been hidden for a minute, so it costs memory only while in
   use. Without a model for the current language the 🎤 corner hint on the
@@ -95,8 +99,11 @@ fcitx5 tray icon keeps working. fcitx5 never even knows skvirt exists.
 - *optional:* **[fcitx5-commit](https://github.com/Vendetta1871/fcitx5-commit)**
   (AUR `fcitx5-commit`, or `fcitx5-commit-git` with `skvirt-git`) — lets skvirt insert dictated text, pinyin
   candidates and characters the layout has no key for as one input-method
-  commit instead of key taps: instant and layout-independent. Without it
-  skvirt types them (slower; unicode entry for the rest)
+  commit instead of key taps: instant and layout-independent. Version
+  **0.2.0 or newer** also enables *live* voice dictation: the phrase being
+  spoken shows as an underlined preedit and finished phrases replace it;
+  with an older version phrases appear one by one after each pause. Without
+  the addon skvirt types them (slower; unicode entry for the rest)
 - The user must be in the **`input`** group (to read the touchscreen via evdev
   and to write to `/dev/uinput`):
 
@@ -187,10 +194,12 @@ Settings (or run it from the build tree:
 - `SettingsBridge` + `kcm/` — KConfigXT settings (`skvirtrc`) shared with a
   KQuickManagedConfigModule KCM; `KConfigWatcher` reloads them live.
 - `VoiceInput` — push-to-talk dictation: records the microphone with Qt
-  Multimedia (16 kHz mono PCM), decodes it on a worker thread with vosk-api
-  (the model loads lazily per keyboard language and vosk refcounts it, so the
-  idle-unload timer can drop it while a decode still runs); the transcript is
-  committed through fcitx5-commit when it's installed, else typed on the keys
+  Multimedia and streams mono 16-bit PCM to a vosk-api worker thread while
+  you speak; finalized utterances come out as segments, the in-progress one
+  as partial results (the model loads lazily per keyboard language and vosk
+  refcounts it, so the idle-unload timer can drop it while a take still
+  decodes). In live mode partials show as an fcitx5 preedit and segments are
+  committed through fcitx5-commit; otherwise segments are typed on the keys
   of the active layout (looked up from the generated rows), with the unicode
   path for characters the layout has no key for.
 

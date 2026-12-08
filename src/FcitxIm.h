@@ -43,6 +43,28 @@ public:
     // typing keys.
     bool commitString(const QString &text) const;
 
+    // Outcome of a SetPreedit call.
+    enum class PreeditReply {
+        Ok,          // the preedit is shown (or cleared, for empty text)
+        Refused,     // the addon refused: no focus, or focus moved mid-take
+        Unsupported, // no addon with SetPreedit (old or missing)
+    };
+
+    // Show `text` as an IME preedit (underlined composing text) on the
+    // focused input context; empty text clears it. Blocking (500 ms cap like
+    // commitString); used once at take start as the live-mode probe.
+    PreeditReply setPreedit(const QString &text) const;
+
+    // Fire-and-forget SetPreedit for the frequent live updates: keeps the GUI
+    // thread free and, because calls on one connection are delivered in
+    // order, can't be overtaken by a later blocking CommitString. Emits
+    // preeditRefused() when the addon refuses or errors out.
+    void setPreeditAsync(const QString &text);
+
+signals:
+    // SetPreedit was refused or failed — the focused field went away.
+    void preeditRefused();
+
 private:
     void ensureLabelCache();
 
