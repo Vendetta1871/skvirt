@@ -195,11 +195,13 @@ Item {
 
         // The space bar hides the voice input: tap, then press-and-hold.
         // Same corner-hint slot as the alternates, shown while a Vosk
-        // model for the active keyboard language is installed.
+        // model for the active keyboard language is installed. A monochrome
+        // record dot (⏺ + text-variation selector) so it takes the key's
+        // theme colour instead of rendering as a colour emoji.
         Text {
             visible: root.keyName === "space" && Settings.voiceInput
                      && KeyboardController.voiceAvailable && !root.voiceRecording
-            text: "🎤"
+            text: "⏺\uFE0E"
             color: root.pressed ? root.theme.accentText : root.theme.subText
             opacity: 0.75
             font.pixelSize: Math.round(root.height * 0.20)
