@@ -143,7 +143,7 @@ signals:
     void partial(quint64 take, const QString &text);
     void segment(quint64 take, const QString &text);
     void finished(quint64 take);
-    void failed(const QString &message);
+    void failed(quint64 take, const QString &message);
 
 public slots:
     void begin(quint64 take, const QString &modelPath, int sampleRate);
@@ -181,7 +181,7 @@ void VoskWorker::begin(quint64 take, const QString &modelPath, int sampleRate)
         m_model = vosk_model_new(modelPath.toUtf8().constData());
         m_modelPath = m_model ? modelPath : QString();
         if (!m_model) {
-            emit failed(QStringLiteral("could not load the Vosk model from %1")
+            emit failed(take, QStringLiteral("could not load the Vosk model from %1")
                             .arg(modelPath));
             return;
         }
@@ -193,7 +193,7 @@ void VoskWorker::begin(quint64 take, const QString &modelPath, int sampleRate)
     // if the model is released from under us meanwhile.
     m_rec = vosk_recognizer_new(m_model, float(m_sampleRate));
     if (!m_rec) {
-        emit failed(QStringLiteral("could not start a Vosk recognizer"));
+        emit failed(take, QStringLiteral("could not start a Vosk recognizer"));
         return;
     }
 }
@@ -315,7 +315,14 @@ VoiceInput::VoiceInput(QObject *parent) : QObject(parent)
         if (take == m_takeId)
             emit finished();
     });
-    connect(m_worker, &VoskWorker::failed, this, &VoiceInput::failed);
+    connect(m_worker, &VoskWorker::failed, this, [this](quint64 take, const QString &message) {
+        if (take != m_takeId)
+            return;
+        // Nothing of this take can be decoded: stop capturing right away
+        // instead of recording into the void until the key is released.
+        cancelRecording();
+        emit failed(message);
+    });
 
     m_limitTimer = new QTimer(this);
     m_limitTimer->setSingleShot(true);

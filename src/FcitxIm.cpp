@@ -213,13 +213,16 @@ void FcitxIm::setPreeditAsync(const QString &text)
     call << text;
     QDBusPendingCall pending = QDBusConnection::sessionBus().asyncCall(call);
     auto *watcher = new QDBusPendingCallWatcher(pending, this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher] {
+    // Clearing calls are expected to be refused once focus has moved: only a
+    // refused update of shown text means the take lost its field.
+    const bool clearing = text.isEmpty();
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, clearing] {
         watcher->deleteLater();
         const QDBusMessage reply = watcher->reply();
         const bool ok = !watcher->error().isValid()
             && reply.type() == QDBusMessage::ReplyMessage
             && !reply.arguments().isEmpty() && reply.arguments().at(0).toBool();
-        if (!ok)
+        if (!ok && !clearing)
             emit preeditRefused();
     });
 }

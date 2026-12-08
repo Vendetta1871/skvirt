@@ -141,8 +141,10 @@ void KeyboardController::initBackend()
             qDebug() << "skvirt: voice input: committed" << text.size()
                      << "chars via fcitx5-commit";
         } else {
-            if (m_voiceLive)
-                m_voiceLive = false;  // the addon stopped answering: finish this take typed
+            if (m_voiceLive) {  // the addon stopped answering: finish this take typed
+                clearVoicePreedit();  // keep the partial from lingering beside the typed text
+                m_voiceLive = false;
+            }
             typeRecognizedText(prefix + text);
         }
         ++m_voiceSegments;
@@ -159,6 +161,11 @@ void KeyboardController::initBackend()
     connect(m_voice.get(), &VoiceInput::failed, this,
             [this](const QString &message) { voiceError(message); });
     connect(m_fcitx.get(), &FcitxIm::preeditRefused, this, [this] {
+        // A late reply after the take has ended (or fell back to typing)
+        // concerns nobody.
+        if (!m_voiceLive || (m_voiceState != QLatin1String("recording")
+                             && m_voiceState != QLatin1String("processing")))
+            return;
         // Focus moved mid-take: the take is over, already committed segments stay.
         m_voice->cancelRecording();
         clearVoicePreedit();
