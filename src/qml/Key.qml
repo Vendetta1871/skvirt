@@ -195,21 +195,21 @@ Item {
 
         // The space bar hides the voice input: tap, then press-and-hold.
         // Same corner-hint slot as the alternates, shown while a Vosk
-        // model for the active keyboard language is installed. A monochrome
-        // record dot (⏺ + text-variation selector) so it takes the key's
-        // theme colour instead of rendering as a colour emoji.
-        Text {
+        // model for the active keyboard language is installed. A drawn record
+        // dot rather than a glyph: fonts substitute colour emoji for the
+        // record/microphone symbols, a plain circle always takes the theme.
+        Rectangle {
             visible: root.keyName === "space" && Settings.voiceInput
                      && KeyboardController.voiceAvailable && !root.voiceRecording
-            text: "⏺\uFE0E"
+            width: Math.max(4, Math.round(root.height * 0.12))
+            height: width
+            radius: width / 2
             color: root.pressed ? root.theme.accentText : root.theme.subText
             opacity: 0.75
-            font.pixelSize: Math.round(root.height * 0.20)
-            renderType: Text.NativeRendering
 
             anchors.top: parent.top
             anchors.right: parent.right
-            anchors.margins: Math.round(root.height * 0.09)
+            anchors.margins: Math.round(root.height * 0.13)
         }
 
         // Caps-lock indicator light, in the corner of the cap like the LED on
