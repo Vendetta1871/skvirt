@@ -43,11 +43,11 @@ class KeyboardController : public QObject
     Q_PROPERTY(QString layout READ layout NOTIFY layoutChanged)
     Q_PROPERTY(QString layoutLabel READ layoutLabel NOTIFY layoutChanged)
     Q_PROPERTY(QStringList suggestions READ suggestions NOTIFY suggestionsChanged)
-    // Voice input (whisper.cpp): "idle" | "recording" | "processing" | "error".
+    // Voice input (Vosk): "idle" | "recording" | "processing" | "error".
     // voiceMessage carries the detail text for the error state.
     Q_PROPERTY(QString voiceState READ voiceState NOTIFY voiceStateChanged)
     Q_PROPERTY(QString voiceMessage READ voiceMessage NOTIFY voiceStateChanged)
-    // Whether a whisper-server answered the last health probe.
+    // Whether a Vosk model for the active keyboard language is installed.
     Q_PROPERTY(bool voiceAvailable READ voiceAvailable NOTIFY voiceAvailableChanged)
     // Typing rows generated from the active IM's xkb layout (4 rows of
     // [keyName, label, shiftLabel, width]: number row + the three letter
@@ -99,8 +99,8 @@ public:
     // wouldn't (no touch activity, tablet-mode gate), hides it otherwise.
     Q_INVOKABLE void togglePanel();
     // Voice input gesture on the space bar (tap, then press-and-hold):
-    // start/stop recording; on stop the clip goes to whisper-server and the
-    // transcript is typed. cancel discards the take.
+    // start/stop recording; on stop the clip is decoded locally by vosk-api
+    // and the transcript is typed. cancel discards the take.
     Q_INVOKABLE void startVoiceInput();
     Q_INVOKABLE void stopVoiceInput();
     Q_INVOKABLE void cancelVoiceInput();

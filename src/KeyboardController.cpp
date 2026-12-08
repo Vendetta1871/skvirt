@@ -140,7 +140,6 @@ void KeyboardController::initBackend()
         m_voiceAvailable = available;
         emit voiceAvailableChanged();
     });
-    m_voice->checkAvailability();
 
     // Reflect whatever IM fcitx5 is already active on, rather than assuming
     // English.
@@ -149,6 +148,9 @@ void KeyboardController::initBackend()
     m_engine->setInputMethod(m_layout);
     regenerateLayout();
     emit layoutChanged();
+    // The voice model language follows the keyboard; this also runs the first
+    // availability check (a model may not be installed yet).
+    m_voice->setKeyboardIM(m_layout);
 
     // skvirt owns its own visibility policy (touch → show, mouse/lost focus →
     // hide) and injects keys as a plain virtual keyboard. fcitx is never told
@@ -188,10 +190,13 @@ void KeyboardController::setVisible(bool v)
                                                  : m_panelScreen);
     }
     if (m_voice) {
-        if (v)
-            m_voice->checkAvailability();  // re-probe: the server may have (re)started
-        else
-            cancelVoiceInput();            // a hidden panel must not keep recording
+        if (v) {
+            m_voice->panelShown();        // a pending model unload is no longer due
+            m_voice->checkAvailability(); // a model may have been installed meanwhile
+        } else {
+            cancelVoiceInput();           // a hidden panel must not keep recording
+            m_voice->panelHidden();       // arm the idle model unload
+        }
     }
     emit panelVisibleChanged();
 }
@@ -548,6 +553,7 @@ void KeyboardController::cycleLayout()
     refreshSuggestions();
     regenerateLayout();
     emit layoutChanged();
+    m_voice->setKeyboardIM(next);  // the voice model language follows the keyboard
 }
 
 void KeyboardController::hidePanel()
@@ -572,7 +578,7 @@ void KeyboardController::togglePanel()
     setVisible(true);
 }
 
-// ---- voice input (whisper.cpp) ---------------------------------------------
+// ---- voice input (Vosk) -----------------------------------------------------
 
 void KeyboardController::setVoiceState(const QString &state, const QString &message)
 {
@@ -601,12 +607,11 @@ void KeyboardController::startVoiceInput()
     if (!SkvirtSettings::self()->voiceInput())
         return;
     // Fail fast rather than record a whole take that has nowhere to go. The
-    // re-probe picks up a server started since the panel appeared, so the
+    // re-check picks up a model installed since the panel appeared, so the
     // next attempt works.
     if (!m_voiceAvailable) {
         m_voice->checkAvailability();
-        voiceError(QStringLiteral("whisper-server not reachable at %1")
-                       .arg(SkvirtSettings::self()->whisperServerUrl()));
+        voiceError(m_voice->unavailableReason());
         return;
     }
     if (!m_voice->startRecording())

@@ -83,25 +83,17 @@ Kirigami.FormLayout {
     }
 
     QQC2.TextField {
-        id: whisperUrlField
-        Kirigami.FormData.label: i18n("whisper-server:")
+        id: voskModelDirField
+        Kirigami.FormData.label: i18n("Model directory:")
         enabled: voiceInputCheck.checked
-        text: kcm.settings.whisperServerUrl
-        onEditingFinished: kcm.settings.whisperServerUrl = text
-        Layout.fillWidth: true
-    }
-
-    QQC2.TextField {
-        id: whisperLanguageField
-        Kirigami.FormData.label: i18n("Speech language:")
-        enabled: voiceInputCheck.checked
-        text: kcm.settings.whisperLanguage
-        onEditingFinished: kcm.settings.whisperLanguage = text
+        text: kcm.settings.voskModelDir
+        onEditingFinished: kcm.settings.voskModelDir = text
         Layout.fillWidth: true
     }
 
     QQC2.Label {
-        text: i18n("Requires whisper.cpp's whisper-server (default port 8080). \"auto\" detects the language, a code like \"ru\" pins it; empty uses the server's own -l (\"en\" by default).")
+        text: i18n("One subfolder per language holding a Vosk model (e.g. ru/, en/); empty means ~/.local/share/skvirt/vosk-models. The model for the active keyboard layout loads on the first dictation and is released while the keyboard stays hidden.")
+        wrapMode: Text.WordWrap
         font: Kirigami.Theme.smallFont
         opacity: 0.7
         enabled: voiceInputCheck.checked

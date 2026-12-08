@@ -4,7 +4,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Quick Qml DBus Widgets Network Multimedia)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Quick Qml DBus Widgets Concurrent Multimedia)
 find_package(LayerShellQt REQUIRED)
 find_package(KF6Config REQUIRED)
 find_package(KF6CoreAddons REQUIRED)
@@ -14,6 +14,16 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(HUNSPELL REQUIRED IMPORTED_TARGET hunspell)
 find_package(LibIMECore REQUIRED)
 find_package(LibIMEPinyin REQUIRED)
+
+# Vosk (vosk-api): the speech recognition library voice input is decoded with.
+# No CMake config file ships with it, so locate the header and library by hand.
+find_path(VOSK_INCLUDE_DIR vosk_api.h)
+find_library(VOSK_LIBRARY vosk)
+if(NOT VOSK_INCLUDE_DIR OR NOT VOSK_LIBRARY)
+    message(FATAL_ERROR
+        "vosk-api not found — install the vosk-api package, or point "
+        "VOSK_INCLUDE_DIR/VOSK_LIBRARY at it")
+endif()
 
 qt6_add_executable(skvirt
     src/main.cpp
@@ -29,7 +39,8 @@ qt6_add_executable(skvirt
     src/VoiceInput.cpp
 )
 
-target_include_directories(skvirt PRIVATE src ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(skvirt PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}
+    ${VOSK_INCLUDE_DIR})
 
 # libime/fcitx5 headers need C++20 (std::span, deduced function templates);
 # the rest of the codebase is C++17-clean and compiles fine as C++20.
@@ -53,7 +64,7 @@ target_link_libraries(skvirt PRIVATE
     Qt6::Qml
     Qt6::DBus
     Qt6::Widgets
-    Qt6::Network
+    Qt6::Concurrent
     Qt6::Multimedia
     LayerShellQt::Interface
     KF6::ConfigCore
@@ -63,6 +74,7 @@ target_link_libraries(skvirt PRIVATE
     PkgConfig::HUNSPELL
     LibIME::Core
     LibIME::Pinyin
+    ${VOSK_LIBRARY}
 )
 
 add_subdirectory(kcm)

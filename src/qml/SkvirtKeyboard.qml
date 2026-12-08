@@ -307,7 +307,7 @@ Rectangle {
             }
 
             // Voice-input status: a pulsing dot while recording, then the
-            // state of the round-trip to whisper-server (or its error).
+            // state of the local decode (or its error).
             Item {
                 id: voiceBar
                 visible: root.voiceBarVisible

@@ -37,10 +37,12 @@ fcitx5 tray icon keeps working. fcitx5 never even knows skvirt exists.
   dictionaries for Latin/Cyrillic layouts, and **libime pinyin candidates**
   (the same engine and data as fcitx5-pinyin) when a Chinese IM is active.
   Tapping a pinyin candidate commits the hanzi directly.
-- **Voice input via whisper.cpp (optional):** tap `space`, then press-and-hold
-  it to dictate — recording runs while you hold, releasing transcribes and
-  types the text. Talks over HTTP to a `whisper-server` (default
-  `http://127.0.0.1:8080`); with no server running the 🎤 corner hint on the
+- **Voice input via Vosk (built in, offline):** tap `space`, then press-and-hold
+  it to dictate — recording runs while you hold, releasing decodes with
+  vosk-api and types the text. The recognition model for the active keyboard
+  language loads lazily on the first dictation and is released again once the
+  keyboard has been hidden for a minute, so it costs memory only while in
+  use. Without a model for the current language the 🎤 corner hint on the
   space bar stays hidden and the gesture only shows a short note.
 - **Layout generator:** the on-screen rows are generated at runtime from the
   active IM's xkb symbols (`/usr/share/X11/xkb/symbols/*`), so any
@@ -73,12 +75,23 @@ fcitx5 tray icon keeps working. fcitx5 never even knows skvirt exists.
   suggestions; dictionaries `hunspell-en_us`, `hunspell-ru`, … install
   separately — without them only pinyin suggestions work)
 - fcitx5 as the active input method
-- *optional, for voice input:* **whisper.cpp** (Arch: `whisper-cpp`) running as `whisper-server`,
-  ideally with its Silero VAD so silence doesn't come back as hallucinated
-  text ("Thanks for watching!"):
-  `whisper-server -m ggml-large-v3-turbo.bin -l auto --vad -vm ggml-silero-v5.1.2.bin -vp 200`
-  (`-vp 200` pads speech by 200 ms instead of 30, so word edges aren't
-  clipped); a microphone, obviously
+- **vosk-api** (Arch: `vosk-api`) — voice input is decoded in-process, no
+  server; a microphone, obviously
+- *voice models:* one Vosk model per keyboard language under
+  `~/.local/share/skvirt/vosk-models/` (or the directory set in System
+  Settings), each in a subfolder named after the language — `ru/`, `en/`,
+  `cn/` (the pinyin IM), …:
+  ```sh
+  mkdir -p ~/.local/share/skvirt/vosk-models && cd $_
+  curl -LO https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip
+  unzip vosk-model-small-ru-0.22.zip && mv vosk-model-small-ru-0.22 ru
+  curl -LO https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+  unzip vosk-model-small-en-us-0.15.zip && mv vosk-model-small-en-us-0.15 en
+  ```
+  `keyboard-us`/`keyboard-gb` both use `en/`; any other layout can get voice
+  input by naming its model subfolder after its xkb suffix (`keyboard-de` →
+  `de/`). The small models are ~45 MB each and ~300 MB of RAM while loaded —
+  only held while the keyboard is up and in use, never otherwise.
 - *optional:* **[fcitx5-commit](https://github.com/Vendetta1871/fcitx5-commit)**
   (AUR `fcitx5-commit`, or `fcitx5-commit-git` with `skvirt-git`) — lets skvirt insert dictated text, pinyin
   candidates and characters the layout has no key for as one input-method
@@ -131,12 +144,15 @@ Settings (or run it from the build tree:
   the held number row when the function row is off.
 - **Function key row** — `esc` and F1–F12 on top; the panel keeps its height
   budget, so the keys shrink to make room.
-- **Voice input** — tap `space`, then press-and-hold it to dictate. Needs a
-  `whisper-server` reachable at the configured address (its default port
-  8080). **Speech language** `auto` detects the language per take, a code
-  like `ru` pins it; left empty, the server's own `-l` applies — `en` unless
-  started otherwise. The 🎤 hint on the space bar only appears while the
-  server answers.
+- **Voice input** — tap `space`, then press-and-hold it to dictate. Decoded
+  in-process by Vosk with the model for the active keyboard layout
+  (`keyboard-ru` → `ru/`, `keyboard-us`/`keyboard-gb` → `en/`, the pinyin IM
+  → `cn/`). **Model directory** holds those subfolders; empty means
+  `~/.local/share/skvirt/vosk-models`. The model loads lazily on the first
+  dictation in a language and is released 60 s after the keyboard hides;
+  switching layouts releases a model that no longer matches. The 🎤 hint on
+  the space bar only appears when a model for the current language is
+  installed.
 - **Appearance** — light, dark, or follow the system colour scheme.
 
 ![skvirt settings page in System Settings](screenshots/settings.png)
@@ -171,11 +187,12 @@ Settings (or run it from the build tree:
 - `SettingsBridge` + `kcm/` — KConfigXT settings (`skvirtrc`) shared with a
   KQuickManagedConfigModule KCM; `KConfigWatcher` reloads them live.
 - `VoiceInput` — push-to-talk dictation: records the microphone with Qt
-  Multimedia (16 kHz mono PCM wrapped in WAV) and POSTs the clip to
-  `whisper-server`'s `/inference`; the transcript is committed through
-  fcitx5-commit when it's installed, else typed on the keys of the active
-  layout (looked up from the generated rows), with the unicode path for
-  characters the layout has no key for.
+  Multimedia (16 kHz mono PCM), decodes it on a worker thread with vosk-api
+  (the model loads lazily per keyboard language and vosk refcounts it, so the
+  idle-unload timer can drop it while a decode still runs); the transcript is
+  committed through fcitx5-commit when it's installed, else typed on the keys
+  of the active layout (looked up from the generated rows), with the unicode
+  path for characters the layout has no key for.
 
 ## Limitations
 
@@ -195,4 +212,5 @@ Settings (or run it from the build tree:
 
 ## License
 
-GPLv3 — see [LICENSE](LICENSE).
+GPLv3 — see [LICENSE](LICENSE). Voice input links vosk-api (Apache 2.0); the
+Vosk models referenced above are Apache 2.0 as well.

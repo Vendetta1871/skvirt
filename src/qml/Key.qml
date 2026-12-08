@@ -194,8 +194,8 @@ Item {
         }
 
         // The space bar hides the voice input: tap, then press-and-hold.
-        // Same corner-hint slot as the alternates, shown while a
-        // whisper-server answers its health probe.
+        // Same corner-hint slot as the alternates, shown while a Vosk
+        // model for the active keyboard language is installed.
         Text {
             visible: root.keyName === "space" && Settings.voiceInput
                      && KeyboardController.voiceAvailable && !root.voiceRecording
@@ -410,8 +410,8 @@ Item {
             root.pressed = false
             root.backspaceRepeatActive = false
             if (root.voiceHoldActive) {
-                // Releasing the held space ends the take and sends it off
-                // to whisper-server for transcription.
+                // Releasing the held space ends the take and hands it to
+                // Vosk for decoding.
                 root.voiceHoldActive = false
                 root.spaceSecondPress = false
                 KeyboardController.stopVoiceInput()
